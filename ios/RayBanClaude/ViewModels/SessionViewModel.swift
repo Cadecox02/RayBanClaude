@@ -68,6 +68,13 @@ final class SessionViewModel: ObservableObject {
     /// What Claude remembers about you – in demo mode only in memory
     let memory = MemoryStore(persistent: !DemoMode.isActive)
 
+    /// What live mode is currently looking out for
+    @Published private(set) var watchGoal: String?
+    private var watchTask: Task<Void, Never>?
+    private let watchInterval: UInt64 = 10_000_000_000
+    private static let watchIdPrefix = "watch-"
+    private static let liveNote = "[Live view: the picture shows the last few seconds. Large on the left = right now; small on the right = older, top is oldest. Answer about now, use the older ones only for movement or changes.]"
+
     private var cancellables = Set<AnyCancellable>()
     private var watchdog: Task<Void, Never>?
     private var lastGatewayMode: String?
@@ -183,6 +190,18 @@ final class SessionViewModel: ObservableObject {
 
         // Touchpad and capture button of the glasses (like Meta AI)
         rayBanManager.onGesture = { [weak self] gesture in self?.handleGlassesGesture(gesture) }
+
+        rayBanManager.onLiveEnded = { [weak self] reason in
+            guard let self else { return }
+            self.stopWatching()
+            self.say(reason)
+        }
+        // Live mode switched off anywhere (camera change, disconnect) → nothing left to watch
+        rayBanManager.$liveMode
+            .removeDuplicates()
+            .filter { !$0 }
+            .sink { [weak self] _ in self?.stopWatching() }
+            .store(in: &cancellables)
 
         cameraManager.$connectionStatus
             .sink { [weak self] status in
@@ -604,6 +623,92 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Live mode
+
+    func toggleLive() {
+        handleLiveCommand(rayBanManager.liveMode ? .stop : .start)
+    }
+
+    private func handleLiveCommand(_ command: LiveCommand) {
+        switch command {
+        case .start:
+            if startLive() { say("Live mode on.") }
+        case .stop:
+            stopWatching()
+            rayBanManager.stopLive()
+            say("Live mode off.")
+        case .watch(let goal):
+            guard route == .pc, config.connectionMode == .channel else {
+                say("Watching only works when I'm connected to your PC.")
+                return
+            }
+            guard rayBanManager.liveMode || startLive() else { return }
+            startWatching(goal)
+            say("Okay, watching for \(goal).")
+        case .stopWatching:
+            stopWatching()
+            say("Stopped watching.")
+        }
+    }
+
+    private func startLive() -> Bool {
+        guard canTalk else {
+            notice = "Not connected – pair with the PC first"
+            goIdle()
+            return false
+        }
+        guard activeFrameSource == .rayBan else {
+            say("Live mode needs the glasses. Switch the camera to the glasses first.")
+            return false
+        }
+        rayBanManager.startLive()
+        guard rayBanManager.liveMode else {
+            say("The glasses are not ready yet.")
+            return false
+        }
+        return true
+    }
+
+    /// The app itself says something (no question to Claude)
+    private func say(_ text: String) {
+        transcript.append(TranscriptMessage(role: .system, text: "🔴 \(text)"))
+        speak(text, audioPath: nil)
+    }
+
+    private func startWatching(_ goal: String) {
+        stopWatching()
+        watchGoal = goal
+        let interval = watchInterval
+        watchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: interval)
+                guard !Task.isCancelled, let self else { return }
+                await self.sendWatchCheck(goal)
+            }
+        }
+    }
+
+    private func stopWatching() {
+        watchTask?.cancel()
+        watchTask = nil
+        if watchGoal != nil { watchGoal = nil }
+    }
+
+    /// Quiet check in the background: Claude only speaks up when the goal is met.
+    /// Skipped while a question, an answer or an approval is open.
+    private func sendWatchCheck(_ goal: String) async {
+        guard watchGoal == goal, route == .pc, !isProcessing, pendingPermission == nil,
+              state != .speaking, state != .listening,
+              let sheet = LiveSheet.compose(rayBanManager.recentLiveFrames()) else { return }
+        let id = "\(Self.watchIdPrefix)\(UUID().uuidString.prefix(8))"
+        let text = "[Automatic watch check, not spoken by the user. The user wants to know when: \"\(goal)\". Look at the picture. Not clearly the case yet: end your turn without calling reply or request_photo. Clearly the case: call reply once with one short sentence and reply_to \(id).] \(Self.liveNote)"
+        do {
+            try await bridge.send(.init(id: id, text: text, source: activeFrameSource, mode: modeManager.activeMode, image: sheet))
+        } catch {
+            print("[Live] Watch check not sent: \(error.localizedDescription)")
+        }
+    }
+
     private func handleUserSpeech(_ text: String) async {
         // Open approval or follow-up question? Then "yes"/"no" is the answer to it.
         if let request = pendingPermission, let allow = Self.interpretYesNo(text) {
@@ -614,6 +719,12 @@ final class SessionViewModel: ObservableObject {
         if let confirmation = phoneActions.confirmation, confirmation.options.count == 1, let yes = Self.interpretYesNo(text) {
             if yes { confirmAction(confirmation.options[0]) } else { dismissAction() }
             goIdle()
+            return
+        }
+        if let command = LiveCommand.parse(text, isLive: rayBanManager.liveMode) {
+            currentTranscription = ""
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            handleLiveCommand(command)
             return
         }
         guard !isProcessing else {
@@ -637,20 +748,28 @@ final class SessionViewModel: ObservableObject {
         errorMessage = nil
         goIdle() // while Claude is thinking, the app keeps responding to "Hey Claude"
         // Like Meta AI: photo only if the question needs one – otherwise the camera stays off
-        let image = VisionIntent.needsImage(text) ? await photoForQuestion() : nil
+        // Live mode: every question gets the last few seconds, without waiting for a photo
+        let liveImage = LiveSheet.compose(rayBanManager.recentLiveFrames())
+        let image: Data?
+        if let liveImage {
+            image = liveImage
+        } else {
+            image = VisionIntent.needsImage(text) ? await photoForQuestion() : nil
+        }
+        let wireText = liveImage == nil ? text : "\(text)\n\n\(Self.liveNote)"
 
         if currentRoute == .direct {
-            await sendDirect(text: text, image: image)
+            await sendDirect(text: wireText, image: image)
         } else if viaChannel {
             do {
                 armWatchdog(replyTimeout: false)
-                try await bridge.send(.init(id: id, text: text, source: activeFrameSource, mode: modeManager.activeMode, image: image))
+                try await bridge.send(.init(id: id, text: wireText, source: activeFrameSource, mode: modeManager.activeMode, image: image))
             } catch {
                 errorMessage = error.localizedDescription
                 finishProcessing()
             }
         } else {
-            await sendViaGateway(text: text, image: image)
+            await sendViaGateway(text: wireText, image: image)
         }
     }
 
@@ -782,8 +901,18 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func handleReply(_ reply: ClaudeBridge.Reply) {
+        // Without reply_to it can only be a watch alert if no question is open
+        let isWatchReply = reply.replyTo?.hasPrefix(Self.watchIdPrefix) ?? (watchGoal != nil && !isProcessing)
+        if isWatchReply {
+            // Late answer after "stop watching", or a "not yet" that should have stayed silent
+            guard watchGoal != nil, !reply.text.lowercased().hasPrefix("not yet") else { return }
+        }
         transcript.append(TranscriptMessage(id: reply.id, role: .assistant, text: reply.text, attachments: reply.attachments))
-        finishProcessing()
+        if isWatchReply {
+            stopWatching() // seen – one alert is enough. A question that is still open stays open.
+        } else {
+            finishProcessing()
+        }
         if reply.audioPath == nil && reply.audioData == nil {
             transcript.append(TranscriptMessage(role: .system, text: "🔈 [build \(Self.buildNumber)] The PC sent no voice audio – using the iPhone voice"))
         }

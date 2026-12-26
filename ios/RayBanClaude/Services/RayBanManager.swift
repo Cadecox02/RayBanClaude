@@ -63,6 +63,24 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
     }
 
+    // MARK: Live mode
+
+    /// Live mode: the camera keeps running and the last few frames are kept ready
+    @Published private(set) var liveMode = false
+    /// Live mode ended by itself (time limit, glasses gone) – with the reason to say aloud
+    var onLiveEnded: ((String) -> Void)?
+    private var liveFrames: [(date: Date, jpeg: Data)] = []
+    private var liveTask: Task<Void, Never>?
+    private var baseFrameInterval: TimeInterval = 1.0
+    private var baseJPEGQuality: CGFloat = 0.85
+    private let liveLimit: TimeInterval = 600                 // 10 min, spares the glasses' battery
+    private let liveCheckInterval: UInt64 = 2_000_000_000     // 2 s
+    /// Without a picture for this long, live mode gives up
+    private let liveMaxOutage: TimeInterval = 60
+    /// Camera attached but no stream for this long → rebuild
+    private let liveStuckTimeout: TimeInterval = 20
+    private let liveFrameMaxAge: TimeInterval = 8
+
     // MARK: SDK objects
 
     private var deviceSession: DeviceSession?
@@ -157,7 +175,92 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var restingStatus: FrameSourceStatus { sessionPaused ? .error(Self.pausedMessage) : .standby }
 
     func configure(frameInterval: TimeInterval = 1.0, jpegQuality: CGFloat = 0.85) {
-        gate.update(frameInterval: frameInterval, jpegQuality: jpegQuality)
+        baseFrameInterval = frameInterval
+        baseJPEGQuality = jpegQuality
+        updateGate()
+    }
+
+    private func updateGate() {
+        gate.update(frameInterval: liveMode ? min(baseFrameInterval, 1.0) : baseFrameInterval, jpegQuality: baseJPEGQuality)
+    }
+
+    // MARK: - Live mode
+
+    func startLive() {
+        guard !liveMode, isArmed else { return }
+        liveMode = true
+        liveFrames = []
+        updateGate()
+        idleStopTask?.cancel()
+        idleStopTask = nil
+        prepareCapture()
+        let started = Date()
+        let checkInterval = liveCheckInterval
+        let limit = liveLimit
+        let maxOutage = liveMaxOutage
+        let stuckTimeout = liveStuckTimeout
+        liveTask?.cancel()
+        liveTask = Task { [weak self] in
+            var lastRunning = Date()
+            var stuckSince: Date?
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: checkInterval)
+                guard !Task.isCancelled, let self, self.liveMode else { return }
+                if Date().timeIntervalSince(started) > limit {
+                    self.endLive(reason: "Live mode turned off after ten minutes to save the battery.")
+                    return
+                }
+                if self.isRunning {
+                    lastRunning = Date()
+                    stuckSince = nil
+                    continue
+                }
+                if Date().timeIntervalSince(lastRunning) > maxOutage {
+                    self.endLive(reason: "Live mode stopped. I lost the glasses camera.")
+                    return
+                }
+                guard !self.sessionPaused else { continue } // paused at the touchpad on purpose
+                if self.camera != nil, self.startTask == nil {
+                    let since = stuckSince ?? Date()
+                    stuckSince = since
+                    if Date().timeIntervalSince(since) > stuckTimeout {
+                        stuckSince = nil
+                        self.teardown(status: .connecting)
+                    }
+                } else {
+                    stuckSince = nil
+                    self.prepareCapture() // does nothing while a start is still under way
+                }
+            }
+        }
+    }
+
+    func stopLive() {
+        guard liveMode else { return }
+        clearLive()
+        startTask?.cancel()
+        startTask = nil
+        if keepsSession { stopCamera(status: restingStatus) } else { teardown(status: isArmed ? .standby : .disconnected) }
+    }
+
+    private func endLive(reason: String) {
+        stopLive()
+        onLiveEnded?(reason)
+    }
+
+    private func clearLive() {
+        liveTask?.cancel()
+        liveTask = nil
+        liveMode = false
+        liveFrames = []
+        updateGate()
+    }
+
+    /// The last few seconds, oldest first – empty if the camera is not delivering
+    func recentLiveFrames() -> [Data] {
+        guard liveMode, isRunning else { return [] }
+        let cutoff = Date().addingTimeInterval(-liveFrameMaxAge)
+        return liveFrames.filter { $0.date > cutoff }.map { $0.jpeg }
     }
 
     // MARK: - Registration (one-time, via the Meta AI app)
@@ -233,6 +336,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     func stop() {
         isArmed = false
+        clearLive()
         cancelPendingWork()
         teardown(status: .disconnected)
     }
@@ -258,6 +362,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// demand and switches it off again after a short grace period.
     func capturePhoto() async -> Data? {
         guard isArmed else { return nil }
+        // A still photo can freeze the running video – in live mode the newest frame is the photo
+        if liveMode, isRunning, let frame = latestFrame { return frame }
         if !isRunning {
             guard await bringUpCamera() else {
                 scheduleIdleStop()
@@ -332,6 +438,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// After the grace period without another photo: release the camera (and the session too, without gestures)
     private func scheduleIdleStop() {
         idleStopTask?.cancel()
+        guard !liveMode else { return } // live mode keeps the camera on
         idleStopTask = Task { [weak self, cameraKeepAlive] in
             try? await Task.sleep(nanoseconds: cameraKeepAlive)
             guard !Task.isCancelled, let self, self.isArmed else { return }
@@ -553,7 +660,15 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 guard let self, self.camera === cam else { return }
                 self.latestImage = image
                 self.frameCount += 1
-                if let jpeg { self.latestFrame = jpeg }
+                if let jpeg {
+                    self.latestFrame = jpeg
+                    if self.liveMode {
+                        self.liveFrames.append((date: Date(), jpeg: jpeg))
+                        if self.liveFrames.count > LiveSheet.maxFrames {
+                            self.liveFrames.removeFirst(self.liveFrames.count - LiveSheet.maxFrames)
+                        }
+                    }
+                }
             }
         }.store(in: streamTokens)
 
@@ -620,6 +735,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Back in the foreground, `restoreGestureSession()` brings the gestures back.
     func releaseCamera() {
         isSuspended = true
+        clearLive()
         cancelPendingWork()
         guard deviceSession != nil else { return }
         teardown(status: isArmed ? .standby : .disconnected)
@@ -652,6 +768,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         isRunning = false
         latestFrame = nil
         latestImage = nil
+        liveFrames = []
         connectionStatus = status
     }
 

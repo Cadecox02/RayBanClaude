@@ -77,6 +77,13 @@ struct ContentView: View {
             headerSection
             Spacer()
             cardsSection
+            if viewModel.activeFrameSource == .rayBan, viewModel.canTalk {
+                LiveBar(rayBanManager: viewModel.rayBanManager, watchGoal: viewModel.watchGoal) {
+                    haptic(.medium)
+                    viewModel.toggleLive()
+                }
+                .padding(.horizontal, 16).padding(.top, 10)
+            }
             textInputBar.padding(.horizontal, 16).padding(.top, 10)
             bottomControls.padding(.vertical, 8)
         }
