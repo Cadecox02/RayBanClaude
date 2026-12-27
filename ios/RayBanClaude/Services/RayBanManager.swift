@@ -71,6 +71,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     var onLiveEnded: ((String) -> Void)?
     private var liveFrames: [(date: Date, jpeg: Data)] = []
     private var liveTask: Task<Void, Never>?
+    /// Unpacks the compressed video of the current camera
+    private var frameDecoder: HEVCFrameDecoder?
+    private var lastPicture: Date?
+    /// No new picture for this long → the video counts as stalled
+    private let livePictureTimeout: TimeInterval = 5
     private var baseFrameInterval: TimeInterval = 1.0
     private var baseJPEGQuality: CGFloat = 0.85
     private let liveLimit: TimeInterval = 600                 // 10 min, spares the glasses' battery
@@ -199,6 +204,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         let limit = liveLimit
         let maxOutage = liveMaxOutage
         let stuckTimeout = liveStuckTimeout
+        let pictureTimeout = livePictureTimeout
         liveTask?.cancel()
         liveTask = Task { [weak self] in
             var lastRunning = Date()
@@ -210,16 +216,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                     self.endLive(reason: "Live mode turned off after ten minutes to save the battery.")
                     return
                 }
-                if self.isRunning {
+                // "Streaming" alone is not enough – pictures have to arrive. Paused at the touchpad is on purpose.
+                let fresh = self.isRunning && self.lastPicture.map { Date().timeIntervalSince($0) < pictureTimeout } == true
+                let paused = self.sessionPaused || self.camera?.stream.state == .paused
+                if fresh || paused {
                     lastRunning = Date()
                     stuckSince = nil
                     continue
                 }
                 if Date().timeIntervalSince(lastRunning) > maxOutage {
-                    self.endLive(reason: "Live mode stopped. I lost the glasses camera.")
+                    let unreadable = (self.frameDecoder?.receivedCount ?? 0) > 0
+                    self.endLive(reason: unreadable
+                        ? "Live mode stopped. The glasses are sending video but I can't read it."
+                        : "Live mode stopped. The glasses are not sending any video.")
                     return
                 }
-                guard !self.sessionPaused else { continue } // paused at the touchpad on purpose
                 if self.camera != nil, self.startTask == nil {
                     let since = stuckSince ?? Date()
                     stuckSince = since
@@ -652,13 +663,17 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }.store(in: streamTokens)
 
-        stream.videoFramePublisher.listen { [weak self, gate] frame in
-            // Conversion off the main thread, only the result goes to the UI
-            guard let image = frame.makeUIImage() else { return }
+        let decoder = HEVCFrameDecoder()
+        frameDecoder = decoder
+        stream.videoFramePublisher.listen { [weak self, gate, decoder] frame in
+            // Conversion off the main thread, only the result goes to the UI.
+            // The SDK only turns raw frames into images – compressed ones (hvc1) have to be unpacked here.
+            guard let image = decoder.decode(frame.sampleBuffer).map({ UIImage(cgImage: $0) }) else { return }
             let jpeg = gate.jpegIfDue(image)
             Task { @MainActor [weak self] in
                 guard let self, self.camera === cam else { return }
                 self.latestImage = image
+                self.lastPicture = Date()
                 self.frameCount += 1
                 if let jpeg {
                     self.latestFrame = jpeg
@@ -768,6 +783,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         isRunning = false
         latestFrame = nil
         latestImage = nil
+        lastPicture = nil
         liveFrames = []
         connectionStatus = status
     }

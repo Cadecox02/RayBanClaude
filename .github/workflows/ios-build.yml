@@ -41,6 +41,12 @@ jobs:
         working-directory: ios
         run: xcodegen generate
 
+      - name: Check video decoder
+        working-directory: ios
+        run: |
+          swiftc -swift-version 5 RayBanClaude/Services/HEVCFrameDecoder.swift DecoderCheck/main.swift -o "$RUNNER_TEMP/decodercheck"
+          "$RUNNER_TEMP/decodercheck"
+
       - name: Build app (unsigned)
         working-directory: ios
         run: |

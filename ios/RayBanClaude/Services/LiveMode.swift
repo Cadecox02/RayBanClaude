@@ -84,14 +84,17 @@ struct LiveBar: View {
     let watchGoal: String?
     let onToggle: () -> Void
 
+    /// Only "live" once a picture has actually arrived
+    private var hasPicture: Bool { rayBanManager.isRunning && rayBanManager.latestImage != nil }
+
     private var color: Color {
         guard rayBanManager.liveMode else { return .hudMuted }
-        return rayBanManager.isRunning ? .hudBad : .hudWarn
+        return hasPicture ? .hudBad : .hudWarn
     }
 
     private var label: String {
         guard rayBanManager.liveMode else { return "Go live" }
-        guard rayBanManager.isRunning else { return "Live starting …" }
+        guard hasPicture else { return "Live starting …" }
         return watchGoal.map { "Watching: \($0)" } ?? "Live – tap to stop"
     }
 
